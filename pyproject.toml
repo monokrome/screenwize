@@ -1,0 +1,48 @@
+[project]
+name = "screenwize"
+version = "0.1.0"
+description = "Real-time screen state classifier with hotkey labeling and active learning"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "BSD-2-Clause"}
+authors = [
+    {name = "monokrome"}
+]
+dependencies = [
+    "torch>=2.0",
+    "torchvision>=0.15",
+    "pillow>=10.0",
+    "mss>=9.0",  # Fast screen capture
+    "pynput>=1.7",  # Hotkey detection
+    "onnxruntime>=1.16",  # CPU inference option
+    "opencv-python>=4.8",  # Image display for labeling
+    "onnxscript>=0.5.6",  # ONNX model tools
+    "websockets>=12.0",  # IPC with Rust overlay
+]
+
+[project.optional-dependencies]
+video = [
+    "decord>=0.6",  # Fast video frame extraction
+]
+suggest = [
+    "transformers>=4.36",  # For Moondream VLM
+    "accelerate>=0.26",  # For device_map
+]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.1",
+]
+
+[project.scripts]
+screenwize = "screenwize.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W"]

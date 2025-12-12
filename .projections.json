@@ -1,0 +1,18 @@
+{
+  "screenwize/*.py": {
+    "alternate": "tests/test_{basename}.py",
+    "type": "source"
+  },
+  "tests/test_*.py": {
+    "alternate": "screenwize/{basename}.py",
+    "type": "test"
+  },
+  "watch/src/*.rs": {
+    "alternate": "watch/tests/{basename}.rs",
+    "type": "source"
+  },
+  "watch/tests/*.rs": {
+    "alternate": "watch/src/{basename}.rs",
+    "type": "test"
+  }
+}

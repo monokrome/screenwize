@@ -1,0 +1,44 @@
+[training.thresholds]
+frames = 50
+time = "30m"
+
+[target]
+title = "Borderlands 4"
+executable = "Borderlands4.exe"
+
+[labels]
+multi_label = true
+mappings = [
+    { key = "m", label = "main menu" },
+    { key = "a", label = "inventory" },
+    { key = "s", label = "skills" },
+    { key = "d", label = "sdu" },
+    { key = "f", label = "specializations" },
+    { key = "h", label = "gameplay" },
+    { key = "j", label = "boss" },
+    { key = "k", label = "final stand" },
+    { key = "l", label = "loading" },
+    { key = "x", label = "death" },
+]
+
+# Layout configuration
+[layout.prediction]
+anchor = "top_left"
+offset_x = 10.0
+offset_y_percent = 0.0
+
+[layout.check_in]
+anchor = "top_right"
+offset_x = 20.0
+offset_y_percent = 20.0
+
+[layout.label_hints]
+anchor = "top_center"
+offset_x = 0.0
+offset_y_percent = 0.0
+
+[layout.style]
+background_opacity = 0.78   # 0.0 = transparent, 1.0 = opaque
+show_border = true
+border_opacity = 0.12
+rounding = 8.0
