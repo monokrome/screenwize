@@ -5,6 +5,36 @@ use image::RgbaImage;
 
 use crate::config::{TargetConfig, TargetType};
 
+/// Get the executable filename for a process ID (Windows only)
+#[cfg(target_os = "windows")]
+fn get_exe_name(pid: u32) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let mut buffer = [0u16; 260];
+        let len = GetModuleFileNameExW(handle, None, &mut buffer);
+        let _ = CloseHandle(handle);
+
+        if len == 0 {
+            return None;
+        }
+
+        let path = OsString::from_wide(&buffer[..len as usize]);
+        let path_str = path.to_string_lossy();
+        path_str.rsplit('\\').next().map(|s| s.to_string())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn get_exe_name(_pid: u32) -> Option<String> {
+    None
+}
+
 pub enum CaptureSource {
     Window(xcap::Window),
     Monitor(xcap::Monitor),
@@ -58,14 +88,19 @@ impl CaptureSource {
                         .map(|t| w.title().to_lowercase().contains(t))
                         .unwrap_or(true);
                     let exe_match = exe_lower.as_ref()
-                        .map(|e| w.app_name().to_lowercase().contains(e))
+                        .map(|e| {
+                            get_exe_name(w.process_id())
+                                .map(|exe| exe.to_lowercase().contains(e))
+                                .unwrap_or(false)
+                        })
                         .unwrap_or(true);
                     title_match && exe_match
                 });
 
                 match matched {
                     Some(w) => {
-                        println!("Found window: \"{}\" [{}] ({}x{})", w.title(), w.app_name(), w.width(), w.height());
+                        let exe = get_exe_name(w.process_id()).unwrap_or_default();
+                        println!("Found window: \"{}\" [{}] ({}x{})", w.title(), exe, w.width(), w.height());
                         Ok(CaptureSource::Window(w))
                     }
                     None => {
@@ -76,6 +111,15 @@ impl CaptureSource {
                             (None, None) => unreachable!(),
                         };
                         eprintln!("No window matching {} found.", filter_desc);
+
+                        // Show available windows for debugging
+                        let all_windows = xcap::Window::all().unwrap_or_default();
+                        eprintln!("\nAvailable windows:");
+                        for w in all_windows.iter().filter(|w| !w.title().is_empty()) {
+                            let exe = get_exe_name(w.process_id()).unwrap_or_default();
+                            eprintln!("  \"{}\" [{}]", w.title(), exe);
+                        }
+
                         anyhow::bail!("Target window not found: {}", filter_desc);
                     }
                 }

@@ -7,6 +7,7 @@ mod config;
 mod daemon;
 mod hotkeys;
 mod inference;
+mod input;
 mod overlay;
 mod python;
 mod ui;
@@ -19,7 +20,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 /// Default share directory structure
-const SHARE_DIR: &str = "./share";
+const SHARE_DIR: &str = "share";
 
 /// Get the models directory
 fn models_dir() -> PathBuf {
@@ -81,9 +82,9 @@ enum Commands {
         #[arg(short, long)]
         data: Option<PathBuf>,
 
-        /// Use GPU for inference
+        /// Force CPU (GPU is default, or set device="cpu" in config)
         #[arg(long)]
-        gpu: bool,
+        cpu: bool,
 
         /// Daemon port for IPC
         #[arg(long, default_value = "9998")]
@@ -128,9 +129,9 @@ enum Commands {
         #[arg(long, default_value = "0.001")]
         lr: f32,
 
-        /// Use GPU for training
+        /// Force CPU for training (GPU is default)
         #[arg(long)]
-        gpu: bool,
+        cpu: bool,
 
         /// Multi-label classification mode
         #[arg(long)]
@@ -227,9 +228,9 @@ enum Commands {
         #[arg(long, default_value = "0.5")]
         threshold: f32,
 
-        /// Use GPU
+        /// Force CPU (GPU is default)
         #[arg(long)]
-        gpu: bool,
+        cpu: bool,
 
         /// Show captured frame with predictions
         #[arg(long)]
@@ -319,7 +320,7 @@ fn main() -> Result<()> {
             train,
             model,
             data,
-            gpu,
+            cpu,
             port,
             target_type,
             target_title,
@@ -330,6 +331,9 @@ fn main() -> Result<()> {
 
             let model = model.unwrap_or_else(|| model_path(&category, "onnx"));
             let data = data.unwrap_or_else(|| dataset_path(&category));
+
+            // --cpu flag overrides config (GPU is default)
+            let use_gpu = !cpu && config.use_gpu();
 
             // CLI args override config
             if target_type != "window" {
@@ -348,6 +352,7 @@ fn main() -> Result<()> {
             println!("Category: {}", category);
             println!("Model: {}", model.display());
             println!("Data: {}", data.display());
+            println!("Device: {}", if use_gpu { "GPU" } else { "CPU" });
             println!("Target: {:?}", config.target.target_type);
             if let Some(ref t) = config.target.title {
                 println!("  title: {}", t);
@@ -356,7 +361,7 @@ fn main() -> Result<()> {
                 println!("  executable: {}", e);
             }
 
-            overlay::run(model, train, data, gpu, port, config, &category)?;
+            overlay::run(model, train, data, use_gpu, port, config, &category)?;
         }
 
         Commands::Train {
@@ -366,22 +371,28 @@ fn main() -> Result<()> {
             epochs,
             batch_size,
             lr,
-            gpu,
+            cpu,
             multi_label,
         } => {
+            let share = PathBuf::from(SHARE_DIR);
+            let config = CategoryConfig::load(&category, &share);
             let data = data.unwrap_or_else(|| dataset_path(&category));
             let output = output.unwrap_or_else(|| model_path(&category, "pt"));
+
+            // --cpu flag overrides config (GPU is default)
+            let use_gpu = !cpu && config.use_gpu();
 
             println!("Category: {}", category);
             println!("Data: {}", data.display());
             println!("Output: {}", output.display());
+            println!("Device: {}", if use_gpu { "GPU" } else { "CPU" });
 
             // Ensure output directory exists
             if let Some(parent) = output.parent() {
                 std::fs::create_dir_all(parent)?;
             }
 
-            python::run_train(&data, &output, epochs, batch_size, lr, gpu, multi_label)?;
+            python::run_train(&data, &output, epochs, batch_size, lr, use_gpu, multi_label)?;
         }
 
         Commands::Export { category, model, output } => {
@@ -446,15 +457,21 @@ fn main() -> Result<()> {
             model,
             fps,
             threshold,
-            gpu,
+            cpu,
             show,
         } => {
+            let share = PathBuf::from(SHARE_DIR);
+            let config = CategoryConfig::load(&category, &share);
             let model = model.unwrap_or_else(|| model_path(&category, "onnx"));
+
+            // --cpu flag overrides config (GPU is default)
+            let use_gpu = !cpu && config.use_gpu();
 
             println!("Category: {}", category);
             println!("Model: {}", model.display());
+            println!("Device: {}", if use_gpu { "GPU" } else { "CPU" });
 
-            python::run_watch(&model, fps, threshold, gpu, show)?;
+            python::run_watch(&model, fps, threshold, use_gpu, show)?;
         }
 
         Commands::Layout {

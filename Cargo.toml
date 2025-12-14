@@ -13,8 +13,8 @@ path = "src/main.rs"
 eframe = { version = "0.29", features = ["persistence"] }
 egui = "0.29"
 
-# ONNX inference
-ort = "2.0.0-rc.10"
+# ONNX inference (CUDA for GPU acceleration)
+ort = { version = "2.0.0-rc.10", features = ["cuda"] }
 
 # Screen capture
 xcap = "0.0.14"

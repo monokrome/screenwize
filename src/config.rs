@@ -9,6 +9,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Category-specific configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CategoryConfig {
+    /// Device for inference/training: "gpu" (default) or "cpu"
+    #[serde(default = "default_device")]
+    pub device: String,
+
     /// Capture target configuration
     #[serde(default)]
     pub target: TargetConfig,
@@ -28,6 +32,104 @@ pub struct CategoryConfig {
     /// VLM suggestion configuration
     #[serde(default)]
     pub suggest: SuggestConfig,
+
+    /// Daemon configuration
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+}
+
+fn default_device() -> String {
+    "gpu".to_string()
+}
+
+/// Daemon configuration
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    /// Logger configurations (e.g., "stdout:info", "share/logs/error.json:error,warning")
+    #[serde(default)]
+    pub logger: Vec<String>,
+}
+
+impl DaemonConfig {
+    /// Parse logger configs into structured format
+    pub fn parsed_loggers(&self) -> Vec<LoggerEntry> {
+        self.logger.iter().filter_map(|s| LoggerEntry::parse(s)).collect()
+    }
+}
+
+/// Parsed logger entry
+#[derive(Debug, Clone)]
+pub struct LoggerEntry {
+    pub destination: LogDestination,
+    pub levels: Vec<LogLevel>,
+    pub format: LogFormat,
+}
+
+#[derive(Debug, Clone)]
+pub enum LogDestination {
+    Stdout,
+    Stderr,
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LoggerEntry {
+    pub fn parse(s: &str) -> Option<Self> {
+        let parts: Vec<&str> = s.splitn(2, ':').collect();
+        if parts.len() != 2 {
+            return None;
+        }
+
+        let dest_str = parts[0].trim();
+        let levels_str = parts[1].trim();
+
+        let destination = match dest_str.to_lowercase().as_str() {
+            "stdout" => LogDestination::Stdout,
+            "stderr" => LogDestination::Stderr,
+            path => LogDestination::File(PathBuf::from(path)),
+        };
+
+        let format = match &destination {
+            LogDestination::File(p) => {
+                if p.extension().map(|e| e == "json").unwrap_or(false) {
+                    LogFormat::Json
+                } else {
+                    LogFormat::Text
+                }
+            }
+            _ => LogFormat::Text,
+        };
+
+        let levels: Vec<LogLevel> = levels_str
+            .split(',')
+            .filter_map(|l| match l.trim().to_lowercase().as_str() {
+                "debug" => Some(LogLevel::Debug),
+                "info" => Some(LogLevel::Info),
+                "warning" | "warn" => Some(LogLevel::Warning),
+                "error" | "err" => Some(LogLevel::Error),
+                _ => None,
+            })
+            .collect();
+
+        if levels.is_empty() {
+            return None;
+        }
+
+        Some(LoggerEntry { destination, levels, format })
+    }
 }
 
 /// Training configuration
@@ -142,6 +244,25 @@ pub struct SuggestConfig {
     /// Custom prompt for VLM (use {category} as placeholder)
     #[serde(default)]
     pub prompt: Option<String>,
+
+    /// Automatic suggestion interval (e.g. "5m", "300s")
+    #[serde(default)]
+    pub interval: Option<String>,
+}
+
+impl SuggestConfig {
+    /// Parse interval string to seconds
+    pub fn interval_secs(&self) -> Option<u64> {
+        let s = self.interval.as_ref()?;
+        let s = s.trim();
+        if s.ends_with('m') {
+            s[..s.len()-1].parse::<u64>().ok().map(|m| m * 60)
+        } else if s.ends_with('s') {
+            s[..s.len()-1].parse::<u64>().ok()
+        } else {
+            s.parse::<u64>().ok()
+        }
+    }
 }
 
 /// Capture target type
@@ -188,9 +309,25 @@ pub struct LayoutConfig {
     #[serde(default = "default_label_hints_position")]
     pub label_hints: Position,
 
+    /// Suggestion panel position (VLM suggestions)
+    #[serde(default = "default_suggestion_position")]
+    pub suggestion: Position,
+
+    /// Submission preview position (after labeling)
+    #[serde(default = "default_submission_position")]
+    pub submission: Position,
+
+    /// Status message position
+    #[serde(default = "default_status_position")]
+    pub status: Position,
+
     /// Style settings for overlay windows
     #[serde(default)]
     pub style: StyleConfig,
+
+    /// Panel-specific configurations
+    #[serde(default)]
+    pub panels: PanelConfigs,
 }
 
 /// Style configuration for overlay appearance
@@ -211,6 +348,14 @@ pub struct StyleConfig {
     /// Corner rounding in pixels
     #[serde(default = "default_rounding")]
     pub rounding: f32,
+
+    /// Font size in pixels (negative for character height)
+    #[serde(default = "default_font_size")]
+    pub font_size: i32,
+
+    /// Default padding for panels
+    #[serde(default = "default_padding")]
+    pub padding: i32,
 }
 
 impl Default for StyleConfig {
@@ -220,7 +365,192 @@ impl Default for StyleConfig {
             show_border: default_show_border(),
             border_opacity: default_border_opacity(),
             rounding: default_rounding(),
+            font_size: default_font_size(),
+            padding: default_padding(),
         }
+    }
+}
+
+fn default_font_size() -> i32 {
+    16
+}
+
+fn default_padding() -> i32 {
+    12
+}
+
+/// RGB color configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Color {
+    pub fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+/// Panel-specific configurations
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelConfigs {
+    /// Check-in panel settings
+    #[serde(default)]
+    pub check_in: PanelConfig,
+
+    /// Submission preview settings
+    #[serde(default = "default_submission_panel")]
+    pub submission: PanelConfig,
+
+    /// Suggestion panel settings
+    #[serde(default = "default_suggestion_panel")]
+    pub suggestion: PanelConfig,
+
+    /// Label hints panel settings
+    #[serde(default = "default_label_hints_panel")]
+    pub label_hints: PanelConfig,
+}
+
+impl Default for PanelConfigs {
+    fn default() -> Self {
+        Self {
+            check_in: PanelConfig::default(),
+            submission: default_submission_panel(),
+            suggestion: default_suggestion_panel(),
+            label_hints: default_label_hints_panel(),
+        }
+    }
+}
+
+/// Configuration for a specific panel type
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelConfig {
+    /// Panel width (0 = auto-size)
+    #[serde(default)]
+    pub width: i32,
+
+    /// Panel height (0 = auto-size)
+    #[serde(default)]
+    pub height: i32,
+
+    /// Preview image width (for panels with image preview)
+    #[serde(default = "default_preview_width")]
+    pub preview_width: i32,
+
+    /// Preview image height
+    #[serde(default = "default_preview_height")]
+    pub preview_height: i32,
+
+    /// Panel padding
+    #[serde(default = "default_padding")]
+    pub padding: i32,
+
+    /// Background color
+    #[serde(default = "default_panel_bg")]
+    pub background: Color,
+
+    /// Border color
+    #[serde(default = "default_panel_border")]
+    pub border: Color,
+
+    /// Text color
+    #[serde(default = "default_text_color")]
+    pub text: Color,
+
+    /// Accent color (for labels, highlights)
+    #[serde(default = "default_accent_color")]
+    pub accent: Color,
+
+    /// Duration to show panel (seconds, 0 = permanent)
+    #[serde(default)]
+    pub timeout_secs: u32,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            preview_width: default_preview_width(),
+            preview_height: default_preview_height(),
+            padding: default_padding(),
+            background: default_panel_bg(),
+            border: default_panel_border(),
+            text: default_text_color(),
+            accent: default_accent_color(),
+            timeout_secs: 0,
+        }
+    }
+}
+
+fn default_preview_width() -> i32 {
+    280
+}
+
+fn default_preview_height() -> i32 {
+    158
+}
+
+fn default_panel_bg() -> Color {
+    Color::new(30, 30, 30)
+}
+
+fn default_panel_border() -> Color {
+    Color::new(255, 255, 255)
+}
+
+fn default_text_color() -> Color {
+    Color::new(255, 255, 255)
+}
+
+fn default_accent_color() -> Color {
+    Color::new(59, 130, 246) // Blue
+}
+
+fn default_submission_panel() -> PanelConfig {
+    PanelConfig {
+        width: 0,
+        height: 0,
+        preview_width: 200,
+        preview_height: 112,
+        padding: 8,
+        background: Color::new(20, 40, 20),
+        border: Color::new(34, 197, 94), // Green
+        text: Color::new(34, 197, 94),
+        accent: Color::new(34, 197, 94),
+        timeout_secs: 2,
+    }
+}
+
+fn default_suggestion_panel() -> PanelConfig {
+    PanelConfig {
+        width: 300,
+        height: 50,
+        preview_width: 0,
+        preview_height: 0,
+        padding: 12,
+        background: Color::new(20, 30, 50),
+        border: Color::new(59, 130, 246), // Blue
+        text: Color::new(150, 150, 150),
+        accent: Color::new(59, 130, 246),
+        timeout_secs: 30,
+    }
+}
+
+fn default_label_hints_panel() -> PanelConfig {
+    PanelConfig {
+        width: 0,
+        height: 0,
+        preview_width: 0,
+        preview_height: 0,
+        padding: 5,
+        background: Color::new(40, 40, 40),
+        border: Color::new(255, 255, 255),
+        text: Color::new(255, 255, 255),
+        accent: Color::new(59, 130, 246),
+        timeout_secs: 0,
     }
 }
 
@@ -246,7 +576,11 @@ impl Default for LayoutConfig {
             prediction: Position::default(),
             check_in: default_check_in_position(),
             label_hints: default_label_hints_position(),
+            suggestion: default_suggestion_position(),
+            submission: default_submission_position(),
+            status: default_status_position(),
             style: StyleConfig::default(),
+            panels: PanelConfigs::default(),
         }
     }
 }
@@ -256,6 +590,7 @@ fn default_check_in_position() -> Position {
         anchor: Anchor::TopRight,
         offset_x: 20.0,
         offset_y_percent: 20.0,
+        offset_x_percent: None,
     }
 }
 
@@ -264,6 +599,34 @@ fn default_label_hints_position() -> Position {
         anchor: Anchor::TopCenter,
         offset_x: 0.0,
         offset_y_percent: 0.0,
+        offset_x_percent: None,
+    }
+}
+
+fn default_suggestion_position() -> Position {
+    Position {
+        anchor: Anchor::BottomLeft,
+        offset_x: 0.0,
+        offset_y_percent: -5.0, // Slight offset from bottom
+        offset_x_percent: Some(30.0), // 30% across screen
+    }
+}
+
+fn default_submission_position() -> Position {
+    Position {
+        anchor: Anchor::BottomRight,
+        offset_x: 0.0,
+        offset_y_percent: -5.0,
+        offset_x_percent: Some(70.0), // 70% across screen
+    }
+}
+
+fn default_status_position() -> Position {
+    Position {
+        anchor: Anchor::BottomLeft,
+        offset_x: 14.0,
+        offset_y_percent: -3.0, // Near bottom
+        offset_x_percent: None,
     }
 }
 
@@ -281,6 +644,10 @@ pub struct Position {
     /// Y offset as percentage of screen height
     #[serde(default)]
     pub offset_y_percent: f32,
+
+    /// X position as percentage of screen width (overrides anchor X if set)
+    #[serde(default)]
+    pub offset_x_percent: Option<f32>,
 }
 
 impl Default for Position {
@@ -289,6 +656,7 @@ impl Default for Position {
             anchor: Anchor::TopLeft,
             offset_x: 10.0,
             offset_y_percent: 0.0,
+            offset_x_percent: None,
         }
     }
 }
@@ -308,17 +676,43 @@ pub enum Anchor {
 }
 
 impl CategoryConfig {
-    /// Load config for a category, or return defaults if not found
+    /// Load config for a category, inheriting from defaults.toml
     pub fn load(category: &str, share_dir: &Path) -> Self {
+        let defaults_path = PathBuf::from("etc").join("defaults.toml");
         let config_path = Self::config_path(category, share_dir);
 
+        // Start with defaults.toml if it exists
+        let mut base_value: toml::Value = if defaults_path.exists() {
+            match std::fs::read_to_string(&defaults_path) {
+                Ok(content) => {
+                    match toml::from_str(&content) {
+                        Ok(v) => {
+                            println!("Loaded defaults: {}", defaults_path.display());
+                            v
+                        }
+                        Err(e) => {
+                            eprintln!("Failed to parse defaults {}: {}", defaults_path.display(), e);
+                            toml::Value::Table(toml::map::Map::new())
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Failed to read defaults {}: {}", defaults_path.display(), e);
+                    toml::Value::Table(toml::map::Map::new())
+                }
+            }
+        } else {
+            toml::Value::Table(toml::map::Map::new())
+        };
+
+        // Merge category-specific config on top
         if config_path.exists() {
             match std::fs::read_to_string(&config_path) {
                 Ok(content) => {
-                    match toml::from_str(&content) {
-                        Ok(config) => {
+                    match toml::from_str::<toml::Value>(&content) {
+                        Ok(category_value) => {
                             println!("Loaded config: {}", config_path.display());
-                            return config;
+                            Self::merge_toml(&mut base_value, category_value);
                         }
                         Err(e) => {
                             eprintln!("Failed to parse config {}: {}", config_path.display(), e);
@@ -331,12 +725,42 @@ impl CategoryConfig {
             }
         }
 
-        Self::default()
+        // Deserialize merged config
+        match base_value.try_into() {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("Failed to deserialize merged config: {}", e);
+                Self::default()
+            }
+        }
+    }
+
+    /// Deep merge two TOML values, with overlay taking precedence
+    fn merge_toml(base: &mut toml::Value, overlay: toml::Value) {
+        match (base, overlay) {
+            (toml::Value::Table(base_table), toml::Value::Table(overlay_table)) => {
+                for (key, overlay_val) in overlay_table {
+                    if let Some(base_val) = base_table.get_mut(&key) {
+                        Self::merge_toml(base_val, overlay_val);
+                    } else {
+                        base_table.insert(key, overlay_val);
+                    }
+                }
+            }
+            (base, overlay) => {
+                *base = overlay;
+            }
+        }
     }
 
     /// Get the config file path for a category
     pub fn config_path(category: &str, _share_dir: &Path) -> PathBuf {
         PathBuf::from("etc").join(format!("{}.toml", category))
+    }
+
+    /// Check if GPU should be used (based on config)
+    pub fn use_gpu(&self) -> bool {
+        self.device.to_lowercase() != "cpu"
     }
 
     /// Save config to file
@@ -413,6 +837,14 @@ rounding = 8.0
 # VLM suggestion settings
 [suggest]
 # prompt = "What is happening in this screenshot of {{category}}?"
+
+# Daemon logging configuration
+# Format: "destination:levels" where:
+#   destination = stdout, stderr, or a file path
+#   levels = comma-separated list of: debug, info, warning, error
+# File format is auto-detected from extension (.json = JSON, otherwise text)
+[daemon]
+# logger = ["stdout:info", "share/logs/{{}}.json:error,warning"]
 "#, category);
 
         std::fs::write(&config_path, content)?;

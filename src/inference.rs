@@ -5,6 +5,7 @@ use std::fs;
 use std::time::SystemTime;
 
 use image::{DynamicImage, RgbaImage, imageops::FilterType};
+use ort::execution_providers::CUDAExecutionProvider;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use ort::value::Tensor;
 
@@ -54,8 +55,9 @@ impl Classifier {
         // Get file modification time
         let last_modified = fs::metadata(model_path).ok().and_then(|m| m.modified().ok());
 
-        // Initialize ONNX Runtime session
+        // Initialize ONNX Runtime session with CUDA (falls back to CPU if unavailable)
         let session = Session::builder()?
+            .with_execution_providers([CUDAExecutionProvider::default().build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .commit_from_file(model_path)?;
 
@@ -99,8 +101,9 @@ impl Classifier {
             .map(String::from)
             .collect();
 
-        // Reload ONNX session
+        // Reload ONNX session with CUDA
         let session = Session::builder()?
+            .with_execution_providers([CUDAExecutionProvider::default().build()])?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .commit_from_file(&self.model_path)?;
 

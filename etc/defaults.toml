@@ -1,0 +1,105 @@
+# Screenwize default configuration
+# Category-specific configs inherit from this file
+
+# Device for inference/training: "gpu" (default) or "cpu"
+device = "gpu"
+
+[training.thresholds]
+frames = 50
+# time = "30m"
+
+[labels]
+multi_label = true
+mappings = []
+
+# Layout positioning
+# Anchors: top_left, top_center, top_right, bottom_left, bottom_center, bottom_right, center
+# offset_x: pixels from anchor
+# offset_y_percent: percentage of screen height
+# offset_x_percent: percentage of screen width (overrides anchor X if set)
+
+[layout.prediction]
+anchor = "top_left"
+offset_x = 10.0
+offset_y_percent = 0.0
+
+[layout.check_in]
+anchor = "top_right"
+offset_x = 20.0
+offset_y_percent = 20.0
+
+[layout.label_hints]
+anchor = "top_center"
+offset_x = 0.0
+offset_y_percent = 0.0
+
+[layout.suggestion]
+anchor = "bottom_left"
+offset_x_percent = 30.0
+offset_y_percent = -5.0
+
+[layout.submission]
+anchor = "bottom_right"
+offset_x_percent = 70.0
+offset_y_percent = -5.0
+
+[layout.status]
+anchor = "bottom_left"
+offset_x = 14.0
+offset_y_percent = -3.0
+
+# Global style settings
+[layout.style]
+background_opacity = 0.78
+show_border = true
+border_opacity = 0.12
+rounding = 8.0
+font_size = 16
+padding = 12
+
+# Panel-specific configurations
+[layout.panels.check_in]
+preview_width = 280
+preview_height = 158
+padding = 12
+background = { r = 30, g = 30, b = 30 }
+border = { r = 255, g = 255, b = 255 }
+text = { r = 255, g = 255, b = 255 }
+accent = { r = 59, g = 130, b = 246 }
+
+[layout.panels.submission]
+preview_width = 200
+preview_height = 112
+padding = 8
+background = { r = 20, g = 40, b = 20 }
+border = { r = 34, g = 197, b = 94 }
+text = { r = 34, g = 197, b = 94 }
+accent = { r = 34, g = 197, b = 94 }
+timeout_secs = 2
+
+[layout.panels.suggestion]
+preview_width = 200
+preview_height = 112
+padding = 12
+background = { r = 20, g = 30, b = 50 }
+border = { r = 59, g = 130, b = 246 }
+text = { r = 150, g = 150, b = 150 }
+accent = { r = 59, g = 130, b = 246 }
+timeout_secs = 30
+
+[layout.panels.label_hints]
+padding = 5
+background = { r = 40, g = 40, b = 40 }
+border = { r = 255, g = 255, b = 255 }
+text = { r = 255, g = 255, b = 255 }
+accent = { r = 59, g = 130, b = 246 }
+
+# VLM suggestion settings
+# Available placeholders: {category}, {current_labels}
+[suggest]
+prompt = "In {category}, use one lowercase word to describe this scene. Avoid these existing labels: {current_labels}. Reply with ONLY one word."
+# interval = "5m"
+
+# Daemon logging
+[daemon]
+logger = ["stdout:info"]

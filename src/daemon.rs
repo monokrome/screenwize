@@ -1,6 +1,7 @@
 //! Python daemon process management and WebSocket IPC
 
-use std::io::{BufRead, BufReader};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -10,7 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::Local;
 
+use crate::config::{DaemonConfig, LogDestination, LogFormat, LogLevel, LoggerEntry};
 use crate::python::find_python;
 use base64::Engine;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -93,6 +96,16 @@ pub enum IncomingMessage {
     UndoFailed {
         reason: String,
     },
+    #[serde(rename = "suggestion")]
+    Suggestion {
+        image_path: String,
+        suggestion: String,
+    },
+    #[serde(rename = "suggestion_failed")]
+    SuggestionFailed {
+        image_path: String,
+        error: String,
+    },
 }
 
 /// Daemon state shared with UI
@@ -107,6 +120,126 @@ pub struct DaemonState {
     pub classes: Vec<String>,
     pub model_updated: bool,  // Flag to trigger hot-reload
     pub last_error: Option<String>,
+}
+
+/// Logger that routes daemon output based on configuration
+pub struct DaemonLogger {
+    entries: Vec<LoggerEntry>,
+    file_handles: Vec<Option<File>>,
+}
+
+impl DaemonLogger {
+    /// Create a new logger from config entries
+    pub fn new(entries: Vec<LoggerEntry>) -> Self {
+        let file_handles: Vec<Option<File>> = entries.iter().map(|entry| {
+            match &entry.destination {
+                LogDestination::File(path) => {
+                    // Ensure parent directory exists
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .ok()
+                }
+                _ => None,
+            }
+        }).collect();
+
+        Self { entries, file_handles }
+    }
+
+    /// Create a default logger that outputs everything to stdout
+    pub fn default_stdout() -> Self {
+        Self {
+            entries: vec![LoggerEntry {
+                destination: LogDestination::Stdout,
+                levels: vec![LogLevel::Debug, LogLevel::Info, LogLevel::Warning, LogLevel::Error],
+                format: LogFormat::Text,
+            }],
+            file_handles: vec![None],
+        }
+    }
+
+    /// Log a message with the given level
+    pub fn log(&mut self, level: LogLevel, message: &str) {
+        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        for (i, entry) in self.entries.iter().enumerate() {
+            if !entry.levels.contains(&level) {
+                continue;
+            }
+
+            let formatted = match entry.format {
+                LogFormat::Text => format!(
+                    "[{}] [daemon] [{}] {}",
+                    timestamp,
+                    level_str(&level),
+                    message
+                ),
+                LogFormat::Json => format!(
+                    r#"{{"timestamp":"{}","source":"daemon","level":"{}","message":{}}}"#,
+                    timestamp,
+                    level_str(&level),
+                    serde_json::to_string(message).unwrap_or_else(|_| format!("\"{}\"", message))
+                ),
+            };
+
+            match &entry.destination {
+                LogDestination::Stdout => {
+                    println!("{}", formatted);
+                }
+                LogDestination::Stderr => {
+                    eprintln!("{}", formatted);
+                }
+                LogDestination::File(_) => {
+                    if let Some(ref mut file) = self.file_handles[i] {
+                        let _ = writeln!(file, "{}", formatted);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Log info level message
+    pub fn info(&mut self, message: &str) {
+        self.log(LogLevel::Info, message);
+    }
+
+    /// Log error level message
+    pub fn error(&mut self, message: &str) {
+        self.log(LogLevel::Error, message);
+    }
+
+    /// Log warning level message
+    pub fn warning(&mut self, message: &str) {
+        self.log(LogLevel::Warning, message);
+    }
+}
+
+fn level_str(level: &LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Warning => "warning",
+        LogLevel::Error => "error",
+    }
+}
+
+/// Parse log level from daemon output line (heuristic)
+fn parse_level_from_line(line: &str) -> LogLevel {
+    let lower = line.to_lowercase();
+    if lower.contains("error") || lower.contains("failed") || lower.contains("exception") {
+        LogLevel::Error
+    } else if lower.contains("warn") {
+        LogLevel::Warning
+    } else if lower.contains("debug") {
+        LogLevel::Debug
+    } else {
+        LogLevel::Info
+    }
 }
 
 /// Manages the Python daemon process and WebSocket connection
@@ -133,6 +266,7 @@ impl DaemonManager {
         use_gpu: bool,
         category: &str,
         suggest_prompt: Option<&str>,
+        daemon_config: &DaemonConfig,
     ) -> Result<Self> {
         // Check if port is already in use
         if is_port_in_use(host, port) {
@@ -158,6 +292,7 @@ impl DaemonManager {
         let host = host.to_string();
         let category = category.to_string();
         let suggest_prompt = suggest_prompt.map(|s| s.to_string());
+        let logger_entries = daemon_config.parsed_loggers();
 
         thread::spawn(move || {
             daemon_manager_thread(
@@ -173,6 +308,7 @@ impl DaemonManager {
                 use_gpu,
                 category,
                 suggest_prompt,
+                logger_entries,
             );
         });
 
@@ -200,9 +336,17 @@ impl DaemonManager {
 
     /// Send a labeled frame to the daemon
     pub fn send_labeled_frame(&self, image: &RgbaImage, labels: Vec<String>) -> Result<()> {
+        // Resize to 224x224 for training (matches model input size)
+        let resized = image::imageops::resize(
+            image,
+            224,
+            224,
+            image::imageops::FilterType::Triangle,
+        );
+
         let mut png_data = Vec::new();
         let encoder = image::codecs::png::PngEncoder::new(&mut png_data);
-        image.write_with_encoder(encoder)?;
+        resized.write_with_encoder(encoder)?;
 
         let image_b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
 
@@ -287,6 +431,7 @@ fn daemon_manager_thread(
     use_gpu: bool,
     category: String,
     suggest_prompt: Option<String>,
+    logger_entries: Vec<LoggerEntry>,
 ) {
     let mut daemon_process: Option<Child> = None;
     let mut ws: Option<WebSocket<MaybeTlsStream<TcpStream>>> = None;
@@ -306,7 +451,7 @@ fn daemon_manager_thread(
 
             // Spawn new daemon
             println!("Starting Python daemon...");
-            match spawn_daemon(&model_path, &data_dir, &host, port, retrain_every, use_gpu, &category, suggest_prompt.as_deref()) {
+            match spawn_daemon(&model_path, &data_dir, &host, port, retrain_every, use_gpu, &category, suggest_prompt.as_deref(), &logger_entries) {
                 Ok(p) => {
                     daemon_process = Some(p);
                     // Wait for daemon to start
@@ -324,16 +469,21 @@ fn daemon_manager_thread(
         if ws.is_none() {
             let url = format!("ws://{}:{}", host, port);
             match connect(&url) {
-                Ok((socket, _)) => {
+                Ok((mut socket, _)) => {
                     println!("Connected to daemon at {}", url);
-                    ws = Some(socket);
-                    state.lock().connected = true;
+
+                    // Set non-blocking mode once at connection time
+                    match socket.get_ref() {
+                        MaybeTlsStream::Plain(s) => { let _ = s.set_nonblocking(true); }
+                        _ => {}
+                    }
 
                     // Request initial state
-                    if let Some(ref mut socket) = ws {
-                        let msg = serde_json::to_string(&OutgoingMessage::GetState).unwrap();
-                        let _ = socket.send(Message::Text(msg));
-                    }
+                    let msg = serde_json::to_string(&OutgoingMessage::GetState).unwrap();
+                    let _ = socket.send(Message::Text(msg));
+
+                    ws = Some(socket);
+                    state.lock().connected = true;
                 }
                 Err(e) => {
                     state.lock().connected = false;
@@ -356,13 +506,8 @@ fn daemon_manager_thread(
             }
         }
 
-        // Handle incoming messages
+        // Handle incoming messages (socket is already in non-blocking mode)
         if let Some(ref mut socket) = ws {
-            // Set non-blocking for read
-            if let MaybeTlsStream::Plain(ref s) = socket.get_ref() {
-                let _ = s.set_nonblocking(true);
-            }
-
             match socket.read() {
                 Ok(Message::Text(text)) => {
                     if let Ok(msg) = serde_json::from_str::<IncomingMessage>(&text) {
@@ -436,7 +581,13 @@ fn daemon_manager_thread(
                 {
                     // No data available, that's fine
                 }
-                Err(_) => {
+                Err(tungstenite::Error::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // Timeout is fine in non-blocking mode
+                }
+                Err(e) => {
+                    eprintln!("WebSocket error: {:?}", e);
                     ws = None;
                     state.lock().connected = false;
                 }
@@ -462,6 +613,7 @@ fn spawn_daemon(
     use_gpu: bool,
     category: &str,
     suggest_prompt: Option<&str>,
+    logger_entries: &[LoggerEntry],
 ) -> Result<Child> {
     let python = find_python().context("Failed to find Python for daemon")?;
 
@@ -491,21 +643,46 @@ fn spawn_daemon(
 
     let mut child = cmd.spawn().context("Failed to spawn Python daemon")?;
 
-    // Spawn thread to print daemon output
+    // Create logger for stdout (info level by default)
+    let stdout_logger = if logger_entries.is_empty() {
+        Arc::new(std::sync::Mutex::new(DaemonLogger::default_stdout()))
+    } else {
+        Arc::new(std::sync::Mutex::new(DaemonLogger::new(logger_entries.to_vec())))
+    };
+
+    // Spawn thread to process daemon stdout
     if let Some(stdout) = child.stdout.take() {
+        let logger = Arc::clone(&stdout_logger);
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                println!("[daemon] {}", line);
+                let level = parse_level_from_line(&line);
+                if let Ok(mut log) = logger.lock() {
+                    log.log(level, &line);
+                }
             }
         });
     }
 
+    // Create logger for stderr (error level by default)
+    let stderr_logger = if logger_entries.is_empty() {
+        Arc::new(std::sync::Mutex::new(DaemonLogger::default_stdout()))
+    } else {
+        Arc::new(std::sync::Mutex::new(DaemonLogger::new(logger_entries.to_vec())))
+    };
+
+    // Spawn thread to process daemon stderr (treated as errors/warnings)
     if let Some(stderr) = child.stderr.take() {
+        let logger = Arc::clone(&stderr_logger);
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
-                eprintln!("[daemon] {}", line);
+                // Stderr is typically errors/warnings, but parse to be sure
+                let level = parse_level_from_line(&line);
+                let level = if level == LogLevel::Info { LogLevel::Warning } else { level };
+                if let Ok(mut log) = logger.lock() {
+                    log.log(level, &line);
+                }
             }
         });
     }

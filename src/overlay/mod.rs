@@ -64,14 +64,18 @@ pub struct AppState {
     pub is_training: bool,
 
     // Capture state (from hotkeys)
-    pub armed: bool,
     pub new_label_mode: bool,
-    pub pending_labels: Vec<String>,
     pub new_label_buffer: String,
     pub show_label_hints: bool,
 
     // Check-in state
     pub check_in: CheckInState,
+
+    // Last submission preview (frame, labels, timestamp)
+    pub last_submission: Option<(RgbaImage, Vec<String>, Instant)>,
+
+    // Latest VLM suggestion (suggestion text, image path, timestamp)
+    pub last_suggestion: Option<(String, String, Instant)>,
 
     // Status message
     pub status_message: Option<(String, Instant)>,
@@ -102,12 +106,12 @@ impl Default for AppState {
             frames_since_retrain: 0,
             trust_score: 0.0,
             is_training: false,
-            armed: false,
             new_label_mode: false,
-            pending_labels: Vec::new(),
             new_label_buffer: String::new(),
             show_label_hints: false,
             check_in: CheckInState::default(),
+            last_submission: None,
+            last_suggestion: None,
             status_message: None,
             layout: LayoutConfig::default(),
             label_keys: Vec::new(),
@@ -165,206 +169,13 @@ impl OverlayApp {
     fn process_hotkeys(&mut self) {
         let Some(ref hotkeys) = self.hotkeys else { return };
 
-        for event in hotkeys.poll_events() {
-            match event {
-                HotkeyEvent::AltPressed => {
-                    let mut s = self.state.lock().unwrap();
-                    s.show_label_hints = true;
-                }
-
-                HotkeyEvent::AltReleased => {
-                    let mut s = self.state.lock().unwrap();
-                    s.show_label_hints = false;
-                }
-
-                HotkeyEvent::InstantCapture(label) => {
-                    // ALT+[label key] = instant capture with single label
-                    let frame = self.current_frame.lock().unwrap().clone();
-                    if let (Some(ref daemon), Some(frame)) = (&self.daemon, frame) {
-                        if daemon.send_labeled_frame(&frame, vec![label.clone()]).is_ok() {
-                            let mut s = self.state.lock().unwrap();
-                            s.status_message = Some((format!("Saved [{}]", label), Instant::now()));
-                        }
-                    }
-                }
-
-                HotkeyEvent::ArmCapture => {
-                    let mut s = self.state.lock().unwrap();
-                    if !s.armed && !s.new_label_mode {
-                        s.armed = true;
-                        s.pending_labels.clear();
-                        s.status_message = Some(("ARMED - toggle labels, Enter to save".to_string(), Instant::now()));
-                    }
-                    drop(s);
-                    hotkeys.set_armed(true);
-                }
-
-                HotkeyEvent::ToggleLabel(label) => {
-                    let mut s = self.state.lock().unwrap();
-                    if s.armed {
-                        if s.pending_labels.contains(&label) {
-                            s.pending_labels.retain(|l| l != &label);
-                        } else {
-                            s.pending_labels.push(label);
-                        }
-                        let labels = if s.pending_labels.is_empty() {
-                            "none".to_string()
-                        } else {
-                            s.pending_labels.join(", ")
-                        };
-                        s.status_message = Some((format!("ARMED [{}]", labels), Instant::now()));
-                    }
-                }
-
-                HotkeyEvent::ArmedSubmit => {
-                    let mut s = self.state.lock().unwrap();
-                    if s.armed && !s.pending_labels.is_empty() {
-                        let labels = s.pending_labels.clone();
-                        let frame = self.current_frame.lock().unwrap().clone();
-
-                        if let (Some(ref daemon), Some(frame)) = (&self.daemon, frame) {
-                            if daemon.send_labeled_frame(&frame, labels.clone()).is_ok() {
-                                s.status_message = Some((format!("Saved [{}]", labels.join(", ")), Instant::now()));
-                            }
-                        }
-
-                        s.armed = false;
-                        s.pending_labels.clear();
-                        drop(s);
-                        hotkeys.set_armed(false);
-                    } else if s.armed {
-                        s.status_message = Some(("No labels selected".to_string(), Instant::now()));
-                    }
-                }
-
-                HotkeyEvent::ArmedCancel => {
-                    let mut s = self.state.lock().unwrap();
-                    if s.armed {
-                        s.armed = false;
-                        s.pending_labels.clear();
-                        s.status_message = Some(("Cancelled".to_string(), Instant::now()));
-                        drop(s);
-                        hotkeys.set_armed(false);
-                    }
-                }
-
-                HotkeyEvent::ArmedClear => {
-                    let mut s = self.state.lock().unwrap();
-                    if s.armed {
-                        s.pending_labels.clear();
-                        s.status_message = Some(("ARMED [none]".to_string(), Instant::now()));
-                    }
-                }
-
-                HotkeyEvent::NewLabelMode => {
-                    let mut s = self.state.lock().unwrap();
-                    s.new_label_mode = true;
-                    s.new_label_buffer.clear();
-                    s.armed = false;
-                    s.status_message = Some(("Type new label...".to_string(), Instant::now()));
-                    drop(s);
-                    hotkeys.set_new_label_mode(true);
-                    hotkeys.set_armed(false);
-                }
-
-                HotkeyEvent::NewLabelChar(c) => {
-                    let mut s = self.state.lock().unwrap();
-                    s.new_label_buffer.push(c);
-                    s.status_message = Some((format!("New label: {}_", s.new_label_buffer), Instant::now()));
-                }
-
-                HotkeyEvent::NewLabelBackspace => {
-                    let mut s = self.state.lock().unwrap();
-                    s.new_label_buffer.pop();
-                    s.status_message = Some((format!("New label: {}_", s.new_label_buffer), Instant::now()));
-                }
-
-                HotkeyEvent::NewLabelConfirm => {
-                    let mut s = self.state.lock().unwrap();
-                    let label = s.new_label_buffer.clone();
-                    if !label.is_empty() {
-                        let frame = self.current_frame.lock().unwrap().clone();
-                        if let (Some(ref daemon), Some(frame)) = (&self.daemon, frame) {
-                            if daemon.send_labeled_frame(&frame, vec![label.clone()]).is_ok() {
-                                s.status_message = Some((format!("Saved [{}]", label), Instant::now()));
-                            }
-                        }
-                    }
-                    s.new_label_mode = false;
-                    s.new_label_buffer.clear();
-                    drop(s);
-                    hotkeys.set_new_label_mode(false);
-                }
-
-                HotkeyEvent::NewLabelCancel => {
-                    let mut s = self.state.lock().unwrap();
-                    s.new_label_mode = false;
-                    s.new_label_buffer.clear();
-                    s.status_message = Some(("Cancelled".to_string(), Instant::now()));
-                    drop(s);
-                    hotkeys.set_new_label_mode(false);
-                }
-
-                HotkeyEvent::ConfirmCorrect => {
-                    let mut s = self.state.lock().unwrap();
-                    if s.check_in.active {
-                        if let (Some(ref daemon), Some(ref frame), Some(ref pred)) =
-                            (&self.daemon, &s.check_in.frame, &s.check_in.prediction)
-                        {
-                            let _ = daemon.send_check_in_response(true, None, None);
-                            let _ = daemon.send_labeled_frame(frame, pred.labels.clone());
-                            s.status_message = Some(("Confirmed correct".to_string(), Instant::now()));
-                        }
-                        s.check_in = CheckInState::default();
-                    }
-                }
-
-                HotkeyEvent::ConfirmWrong => {
-                    let mut s = self.state.lock().unwrap();
-                    if s.check_in.active {
-                        if let Some(ref daemon) = &self.daemon {
-                            let _ = daemon.send_check_in_response(false, None, None);
-                            s.status_message = Some(("Marked wrong, discarded".to_string(), Instant::now()));
-                        }
-                        s.check_in = CheckInState::default();
-                    }
-                }
-
-                HotkeyEvent::Undo => {
-                    if let Some(ref daemon) = &self.daemon {
-                        if daemon.send_undo().is_ok() {
-                            let mut s = self.state.lock().unwrap();
-                            s.status_message = Some(("Undo: removed last frame".to_string(), Instant::now()));
-                        }
-                    }
-                }
-
-                HotkeyEvent::SaveAndSuggest => {
-                    // Capture current frame and queue for VLM suggestion
-                    let frame = self.current_frame.lock().unwrap().clone();
-                    if let Some(frame) = frame {
-                        let filename = format!("suggest_{}.png", chrono::Utc::now().format("%Y%m%d_%H%M%S"));
-                        let path = self.data_dir.join("suggest").join(&filename);
-
-                        // Ensure suggest directory exists
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-
-                        // Save frame
-                        if frame.save(&path).is_ok() {
-                            // Send suggest request to daemon
-                            if let Some(ref daemon) = &self.daemon {
-                                let _ = daemon.send_suggest(&path);
-                            }
-
-                            let mut s = self.state.lock().unwrap();
-                            s.status_message = Some((format!("Queued: {}", filename), Instant::now()));
-                        }
-                    }
-                }
-            }
-        }
+        crate::input::process_hotkeys(
+            hotkeys,
+            &self.state,
+            &self.current_frame,
+            self.daemon.as_ref(),
+            &self.data_dir,
+        );
     }
 
     fn process_daemon_messages(&mut self) {
@@ -569,6 +380,7 @@ fn run_eframe(
             use_gpu,
             category,
             config.suggest.prompt.as_deref(),
+            &config.daemon,
         ) {
             Ok(d) => Some(d),
             Err(e) => {

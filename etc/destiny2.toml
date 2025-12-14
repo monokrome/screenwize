@@ -1,6 +1,5 @@
-[training.thresholds]
-frames = 50
-time = "30m"
+# Screenwize configuration for Destiny 2
+# Inherits from etc/defaults.toml
 
 [target]
 title = "Destiny 2"
@@ -9,32 +8,19 @@ executable = "destiny2.exe"
 [labels]
 multi_label = true
 mappings = [
-    { key = "a", label = "gameplay" },
+    { key = "d", label = "danger" },
+    { key = "f", label = "ghost" },
+    { key = "h", label = "gameplay" },
     { key = "j", label = "boss" },
-    { key = "m", label = "menu" },
+    { key = "k", label = "puzzle" },
+    { key = "l", label = "loot" },
+    { key = "g", label = "guardian_down" },
     { key = "i", label = "inventory" },
+    { key = "m", label = "menu" },
+    { key = "o", label = "orbit" },
+    { key = "w", label = "wipe" },
 ]
 
-[layout.prediction]
-anchor = "top_left"
-offset_x = 10.0
-offset_y_percent = 0.0
-
-[layout.check_in]
-anchor = "top_right"
-offset_x = 20.0
-offset_y_percent = 20.0
-
-[layout.label_hints]
-anchor = "top_center"
-offset_x = 0.0
-offset_y_percent = 0.0
-
-[layout.style]
-background_opacity = 0.78   # 0.0 = transparent, 1.0 = opaque
-show_border = true
-border_opacity = 0.12
-rounding = 8.0
-
 [suggest]
-prompt = "In {category}, list: activity type, enemies visible, location, UI state"
+# Uses default prompt template with {category} and {current_labels} placeholders
+interval = "5m"

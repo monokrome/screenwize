@@ -135,7 +135,9 @@ class TrainingDaemon:
         except json.JSONDecodeError:
             print(f"Invalid JSON: {message[:100]}")
         except Exception as e:
+            import traceback
             print(f"Error handling message: {e}")
+            traceback.print_exc()
 
     async def _handle_labeled_frame(self, data):
         """Save a labeled frame and potentially trigger retraining."""
@@ -168,14 +170,16 @@ class TrainingDaemon:
         # Update state
         self.state.total_frames += 1
         self.state.frames_since_retrain += 1
-        self.state.classes.update(labels)
+        # Strip +/- prefixes for class tracking (prefixes stay in CSV for training)
+        clean_labels = [l.lstrip("+-") for l in labels]
+        self.state.classes.update(clean_labels)
         self.state.recent_frames.append((filename, labels))
 
         # Keep only last 50 for undo
         if len(self.state.recent_frames) > 50:
             self.state.recent_frames.pop(0)
 
-        print(f"Saved frame {self.state.total_frames}: [{', '.join(labels)}]")
+        print(f"Saved frame {self.state.total_frames}: {labels}")
 
         # Broadcast update to all clients
         await self._broadcast({
@@ -300,8 +304,17 @@ class TrainingDaemon:
                 device=self.device,
             )
 
+        # Format prompt template with placeholders
+        prompt = self.state.suggest_prompt
+        if prompt:
+            current_labels = ", ".join(sorted(self.state.classes)) if self.state.classes else "none yet"
+            prompt = prompt.format(
+                category=self.state.category,
+                current_labels=current_labels,
+            )
+
         img = Image.open(image_path).convert("RGB")
-        return self.suggester.suggest(img, self.state.suggest_prompt)
+        return self.suggester.suggest(img, prompt)
 
     async def _trigger_retrain(self):
         """Trigger model retraining."""

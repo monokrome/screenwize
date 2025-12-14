@@ -243,17 +243,8 @@ impl OverlayUI {
         for chunk in labels.chunks(labels_per_row) {
             ui.horizontal(|ui| {
                 for (key, label) in chunk {
-                    let is_pending = state.pending_labels.contains(label);
-                    let bg_color = if is_pending {
-                        Color32::from_rgb(34, 197, 94)  // Green if selected
-                    } else {
-                        Color32::from_rgba_unmultiplied(80, 80, 80, 200)
-                    };
-                    let text_color = if is_pending {
-                        Color32::BLACK
-                    } else {
-                        Color32::WHITE
-                    };
+                    let bg_color = Color32::from_rgba_unmultiplied(80, 80, 80, 200);
+                    let text_color = Color32::WHITE;
 
                     egui::Frame::none()
                         .fill(bg_color)

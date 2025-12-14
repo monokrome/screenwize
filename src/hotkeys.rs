@@ -1,6 +1,5 @@
 //! Global hotkey handling for live capture and check-in responses
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -16,12 +15,10 @@ pub enum HotkeyEvent {
     AltPressed,
     /// ALT released - hide label hints
     AltReleased,
-    /// ALT+[label key] - Instant capture with single label
+    /// ALT+[label key] - "This IS [label]" (positive)
     InstantCapture(String),
-    /// ALT+L - Arm capture mode for multi-label
-    ArmCapture,
-    /// ALT+SHIFT+L - Enter new label mode (type custom label)
-    NewLabelMode,
+    /// ALT+SHIFT+[label key] - "This is NOT [label]" (negative)
+    NegativeCapture(String),
     /// ALT+SHIFT+Y - Confirm check-in (prediction correct)
     ConfirmCorrect,
     /// ALT+SHIFT+N - Reject check-in (prediction wrong)
@@ -30,14 +27,6 @@ pub enum HotkeyEvent {
     Undo,
     /// ALT+SHIFT+S - Save frame and queue VLM suggestion
     SaveAndSuggest,
-    /// Label key pressed while armed - toggle label on/off
-    ToggleLabel(String),
-    /// Enter while armed - submit capture
-    ArmedSubmit,
-    /// Escape while armed - cancel without submitting
-    ArmedCancel,
-    /// Backspace while armed - clear all labels
-    ArmedClear,
     /// Character typed in new label mode
     NewLabelChar(char),
     /// Enter pressed in new label mode
@@ -51,9 +40,7 @@ pub enum HotkeyEvent {
 /// State of hotkey system
 #[derive(Debug, Clone, Default)]
 pub struct HotkeyState {
-    pub armed: bool,
     pub new_label_mode: bool,
-    pub pending_labels: HashSet<String>,
     pub new_label_buffer: String,
 }
 
@@ -116,11 +103,6 @@ impl HotkeyManager {
         self.state.lock().clone()
     }
 
-    /// Set armed state
-    pub fn set_armed(&self, armed: bool) {
-        self.state.lock().armed = armed;
-    }
-
     /// Set new label mode
     pub fn set_new_label_mode(&self, mode: bool) {
         let mut s = self.state.lock();
@@ -128,21 +110,6 @@ impl HotkeyManager {
         if !mode {
             s.new_label_buffer.clear();
         }
-    }
-
-    /// Add a pending label
-    pub fn add_pending_label(&self, label: &str) {
-        self.state.lock().pending_labels.insert(label.to_string());
-    }
-
-    /// Clear pending labels
-    pub fn clear_pending_labels(&self) {
-        self.state.lock().pending_labels.clear();
-    }
-
-    /// Get pending labels
-    pub fn pending_labels(&self) -> Vec<String> {
-        self.state.lock().pending_labels.iter().cloned().collect()
     }
 
     /// Get label for a key
@@ -173,11 +140,20 @@ fn hotkey_listener_thread(
     running: Arc<AtomicBool>,
     labels: Arc<Vec<LabelKey>>,
 ) {
+    use std::collections::HashSet;
+
     let alt_held = Arc::new(AtomicBool::new(false));
     let shift_held = Arc::new(AtomicBool::new(false));
+    let ctrl_held = Arc::new(AtomicBool::new(false));
+    // Track keys held before ALT was pressed (to ignore them for labels)
+    let keys_held: Arc<Mutex<HashSet<Key>>> = Arc::new(Mutex::new(HashSet::new()));
+    let keys_before_alt: Arc<Mutex<HashSet<Key>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let alt_held_clone = Arc::clone(&alt_held);
     let shift_held_clone = Arc::clone(&shift_held);
+    let ctrl_held_clone = Arc::clone(&ctrl_held);
+    let keys_held_clone = Arc::clone(&keys_held);
+    let keys_before_alt_clone = Arc::clone(&keys_before_alt);
     let state_clone = Arc::clone(&state);
     let event_tx_clone = event_tx.clone();
     let labels_clone = Arc::clone(&labels);
@@ -193,20 +169,47 @@ fn hotkey_listener_thread(
 
         match event.event_type {
             EventType::KeyPress(key) => {
+                // Track all held keys (for detecting keys held before ALT)
+                keys_held_clone.lock().insert(key);
+
                 // Track modifiers
                 match key {
                     Key::Alt | Key::AltGr => {
                         if !alt_held_clone.load(Ordering::SeqCst) {
                             alt_held_clone.store(true, Ordering::SeqCst);
-                            let _ = event_tx_clone.send(HotkeyEvent::AltPressed);
+                            // Snapshot currently held keys - these should be ignored for labels
+                            let held = keys_held_clone.lock();
+                            *keys_before_alt_clone.lock() = held.clone();
+                            // Only show hints if CTRL is not held
+                            if !ctrl_held_clone.load(Ordering::SeqCst) {
+                                let _ = event_tx_clone.send(HotkeyEvent::AltPressed);
+                            }
                         }
                     }
                     Key::ShiftLeft | Key::ShiftRight => shift_held_clone.store(true, Ordering::SeqCst),
+                    Key::ControlLeft | Key::ControlRight => {
+                        ctrl_held_clone.store(true, Ordering::SeqCst);
+                        // Hide hints when CTRL is pressed while ALT is held
+                        if alt_held_clone.load(Ordering::SeqCst) {
+                            let _ = event_tx_clone.send(HotkeyEvent::AltReleased);
+                        }
+                    }
                     _ => {}
+                }
+
+                // Detect alt-tab or escape: reset ALT state because we may not receive the release event
+                // Also handles alt+escape, alt+F4, etc.
+                if alt_held_clone.load(Ordering::SeqCst) {
+                    if matches!(key, Key::Tab | Key::Escape | Key::F4) {
+                        alt_held_clone.store(false, Ordering::SeqCst);
+                        let _ = event_tx_clone.send(HotkeyEvent::AltReleased);
+                        return;
+                    }
                 }
 
                 let alt = alt_held_clone.load(Ordering::SeqCst);
                 let shift = shift_held_clone.load(Ordering::SeqCst);
+                let ctrl = ctrl_held_clone.load(Ordering::SeqCst);
                 let s = state_clone.lock();
 
                 // New label mode input (typing custom label)
@@ -230,41 +233,12 @@ fn hotkey_listener_thread(
                     }
                     return;
                 }
-
-                // Armed mode input
-                if s.armed {
-                    drop(s);
-                    match key {
-                        Key::Return => {
-                            let _ = event_tx_clone.send(HotkeyEvent::ArmedSubmit);
-                        }
-                        Key::Escape => {
-                            let _ = event_tx_clone.send(HotkeyEvent::ArmedCancel);
-                        }
-                        Key::Backspace => {
-                            let _ = event_tx_clone.send(HotkeyEvent::ArmedClear);
-                        }
-                        _ => {
-                            // Toggle label keys
-                            if let Some(c) = key_to_char(key) {
-                                if let Some(label) = label_for_key(c) {
-                                    let _ = event_tx_clone.send(HotkeyEvent::ToggleLabel(label));
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
                 drop(s);
 
-                // ALT+SHIFT combinations
-                if alt && shift {
+                // CTRL+ALT combinations (system commands)
+                if ctrl && alt && !shift {
                     if let Some(c) = key_to_char(key) {
                         match c {
-                            'l' => {
-                                let _ = event_tx_clone.send(HotkeyEvent::NewLabelMode);
-                                return;
-                            }
                             'y' => {
                                 let _ = event_tx_clone.send(HotkeyEvent::ConfirmCorrect);
                                 return;
@@ -286,17 +260,30 @@ fn hotkey_listener_thread(
                     }
                 }
 
-                // ALT+key combinations (no shift)
-                if alt && !shift {
+                // Check if this key was held before ALT (should be ignored for labels)
+                let was_before_alt = keys_before_alt_clone.lock().contains(&key);
+
+                // ALT+SHIFT combinations (negative labels)
+                if alt && shift && !ctrl && !was_before_alt {
                     if let Some(c) = key_to_char(key) {
-                        // ALT+L = arm for multi-label
-                        if c == 'l' {
-                            let _ = event_tx_clone.send(HotkeyEvent::ArmCapture);
+                        // ALT+SHIFT+[label key] = "this is NOT [label]" (negative)
+                        if let Some(label) = label_for_key(c) {
+                            let _ = event_tx_clone.send(HotkeyEvent::NegativeCapture(label));
+                            // Hide hints immediately after label selection
+                            let _ = event_tx_clone.send(HotkeyEvent::AltReleased);
                             return;
                         }
-                        // ALT+[label key] = instant capture with that label
+                    }
+                }
+
+                // ALT+key combinations (positive labels, no shift or ctrl)
+                if alt && !shift && !ctrl && !was_before_alt {
+                    if let Some(c) = key_to_char(key) {
+                        // ALT+[label key] = "this IS [label]" (positive)
                         if let Some(label) = label_for_key(c) {
                             let _ = event_tx_clone.send(HotkeyEvent::InstantCapture(label));
+                            // Hide hints immediately after label selection
+                            let _ = event_tx_clone.send(HotkeyEvent::AltReleased);
                             return;
                         }
                     }
@@ -304,15 +291,27 @@ fn hotkey_listener_thread(
             }
 
             EventType::KeyRelease(key) => {
+                // Remove from held keys
+                keys_held_clone.lock().remove(&key);
+
                 // Track modifiers
                 match key {
                     Key::Alt | Key::AltGr => {
                         if alt_held_clone.load(Ordering::SeqCst) {
                             alt_held_clone.store(false, Ordering::SeqCst);
+                            // Clear the pre-ALT keys snapshot
+                            keys_before_alt_clone.lock().clear();
                             let _ = event_tx_clone.send(HotkeyEvent::AltReleased);
                         }
                     }
                     Key::ShiftLeft | Key::ShiftRight => shift_held_clone.store(false, Ordering::SeqCst),
+                    Key::ControlLeft | Key::ControlRight => {
+                        ctrl_held_clone.store(false, Ordering::SeqCst);
+                        // Show hints again if ALT is still held
+                        if alt_held_clone.load(Ordering::SeqCst) {
+                            let _ = event_tx_clone.send(HotkeyEvent::AltPressed);
+                        }
+                    }
                     _ => {}
                 }
             }

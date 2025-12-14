@@ -29,7 +29,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::config::{Anchor, LayoutConfig, Position};
 use crate::overlay::{AppMode, AppState, CaptureSource};
+
+/// Calculate screen position from anchor-based position config
+fn calculate_position(pos: &Position, screen_w: i32, screen_h: i32, widget_w: i32, widget_h: i32) -> (i32, i32) {
+    // If offset_x_percent is set, use it directly for X position
+    let x = if let Some(x_pct) = pos.offset_x_percent {
+        ((screen_w as f32 * x_pct / 100.0) as i32) - widget_w / 2
+    } else {
+        let rel_x = match pos.anchor {
+            Anchor::TopLeft | Anchor::BottomLeft => 0,
+            Anchor::TopCenter | Anchor::BottomCenter | Anchor::Center => (screen_w - widget_w) / 2,
+            Anchor::TopRight | Anchor::BottomRight => screen_w - widget_w,
+        };
+        let x_offset = match pos.anchor {
+            Anchor::TopRight | Anchor::BottomRight => -(pos.offset_x as i32),
+            _ => pos.offset_x as i32,
+        };
+        rel_x + x_offset
+    };
+
+    let rel_y = match pos.anchor {
+        Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight => 0,
+        Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => screen_h - widget_h,
+        Anchor::Center => (screen_h - widget_h) / 2,
+    };
+
+    let y_offset = (screen_h as f32 * (pos.offset_y_percent / 100.0)) as i32;
+
+    (x, rel_y + y_offset)
+}
 
 /// GDI overlay window with per-pixel alpha
 pub struct GdiOverlay {
@@ -216,12 +246,26 @@ impl GdiOverlay {
             // Draw UI elements
             self.draw_prediction(&state);
 
+            if state.check_in.active {
+                self.draw_check_in(&state);
+            }
+
+            // Draw last submission preview
+            if let Some((ref frame, ref labels, _)) = state.last_submission {
+                self.draw_submission_preview(frame, labels, &state.layout);
+            }
+
+            // Draw VLM suggestion with frame preview
+            if let Some((ref suggestion, ref image_path, _)) = state.last_suggestion {
+                self.draw_suggestion(suggestion, image_path, &state.layout);
+            }
+
             if state.show_label_hints && state.mode == AppMode::Train {
                 self.draw_label_hints(&state);
             }
 
             if let Some((ref msg, _)) = state.status_message {
-                self.draw_status(msg);
+                self.draw_status(msg, &state.layout);
             }
 
             if let Some(ref err) = state.error {
@@ -285,6 +329,37 @@ impl GdiOverlay {
         for py in y..(y + h) {
             for px in x..(x + w) {
                 self.set_pixel(px, py, r, g, b, a);
+            }
+        }
+    }
+
+    fn draw_rect_outline(&mut self, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8, a: u8) {
+        // Top and bottom edges
+        for px in x..(x + w) {
+            self.set_pixel(px, y, r, g, b, a);
+            self.set_pixel(px, y + h - 1, r, g, b, a);
+        }
+        // Left and right edges
+        for py in y..(y + h) {
+            self.set_pixel(x, py, r, g, b, a);
+            self.set_pixel(x + w - 1, py, r, g, b, a);
+        }
+    }
+
+    fn draw_image_scaled(&mut self, x: i32, y: i32, w: i32, h: i32, img: &image::RgbaImage) {
+        let src_w = img.width() as f32;
+        let src_h = img.height() as f32;
+
+        for py in 0..h {
+            for px in 0..w {
+                // Map destination pixel to source pixel
+                let src_x = ((px as f32 / w as f32) * src_w) as u32;
+                let src_y = ((py as f32 / h as f32) * src_h) as u32;
+
+                if src_x < img.width() && src_y < img.height() {
+                    let pixel = img.get_pixel(src_x, src_y);
+                    self.set_pixel(x + px, y + py, pixel[0], pixel[1], pixel[2], pixel[3]);
+                }
             }
         }
     }
@@ -430,7 +505,13 @@ impl GdiOverlay {
             };
             self.draw_text(label_x, label_y, &label, purple.0, purple.1, purple.2, 255, true);
         } else if !state.model_loaded {
-            self.draw_text(label_x, text_y, "loading", purple.0, purple.1, purple.2, 255, false);
+            // Show bootstrap message in train mode, loading in watch mode
+            let msg = if matches!(state.mode, crate::overlay::AppMode::Train) {
+                "bootstrapping"
+            } else {
+                "no model"
+            };
+            self.draw_text(label_x, text_y, msg, purple.0, purple.1, purple.2, 255, false);
         }
     }
 
@@ -441,45 +522,205 @@ impl GdiOverlay {
             return; // No labels configured, skip hints
         }
 
-        // No panel background - just chips
-        let panel_w = 500;
-        let panel_x = (self.width - panel_w) / 2;
+        // Calculate panel size based on label count
+        let chips_per_row = 6;
+        let chip_w = 74;
+        let chip_spacing = 6;
+        let row_count = (labels.len() + chips_per_row - 1) / chips_per_row;
+        let chips_in_first_row = labels.len().min(chips_per_row);
+        let panel_w = chips_in_first_row as i32 * (chip_w + chip_spacing) + 4;
+        let panel_h = row_count as i32 * 24 + 10;
 
-        let mut offset_x = panel_x + 10;
-        let mut offset_y = 18;
+        // Use layout config for positioning
+        let (panel_x, panel_y) = calculate_position(
+            &state.layout.label_hints,
+            self.width,
+            self.height,
+            panel_w,
+            panel_h,
+        );
+
+        let mut chip_x = panel_x + 5;
+        let mut chip_y = panel_y + 5;
 
         for (i, (key, label)) in labels.iter().enumerate() {
-            if i == 6 {
-                offset_x = panel_x + 10;
-                offset_y += 24;
+            if i > 0 && i % chips_per_row == 0 {
+                chip_x = panel_x + 5;
+                chip_y += 24;
             }
-
-            let is_pending = state.pending_labels.contains(label);
 
             // Chip background with slight transparency
-            if is_pending {
-                self.fill_rect(offset_x, offset_y, 74, 20, 34, 197, 94, 230);
-            } else {
-                self.fill_rect(offset_x, offset_y, 74, 20, 40, 40, 40, 180);
-            }
+            self.fill_rect(chip_x, chip_y, chip_w, 20, 40, 40, 40, 180);
 
             // Key + label
             let key_str = key.to_uppercase().to_string();
-            self.draw_text(offset_x + 4, offset_y + 3, &key_str, 59, 130, 246, 255, true);
-            self.draw_text(offset_x + 18, offset_y + 3, label, 255, 255, 255, 255, false);
+            self.draw_text(chip_x + 4, chip_y + 3, &key_str, 59, 130, 246, 255, true);
+            self.draw_text(chip_x + 18, chip_y + 3, label, 255, 255, 255, 255, false);
 
-            offset_x += 80;
+            chip_x += chip_w + chip_spacing;
         }
     }
 
-    fn draw_status(&mut self, msg: &str) {
-        // No background - just yellow text
-        let y = self.height - 34;
-        self.draw_text(14, y, msg, 250, 204, 21, 255, false);
+    fn draw_check_in(&mut self, state: &AppState) {
+        // Panel dimensions
+        let preview_w = 280;
+        let preview_h = 158; // 16:9 aspect ratio
+        let padding = 12;
+        let text_height = 60;
+        let panel_w = preview_w + padding * 2;
+        let panel_h = preview_h + text_height + padding * 2;
+
+        // Use layout config for positioning
+        let (panel_x, panel_y) = calculate_position(
+            &state.layout.check_in,
+            self.width,
+            self.height,
+            panel_w,
+            panel_h,
+        );
+
+        // Draw panel background
+        let bg_alpha = (state.layout.style.background_opacity * 255.0) as u8;
+        self.fill_rect(panel_x, panel_y, panel_w, panel_h, 30, 30, 30, bg_alpha);
+
+        // Draw border if enabled
+        if state.layout.style.show_border {
+            let border_alpha = (state.layout.style.border_opacity * 255.0) as u8;
+            self.draw_rect_outline(panel_x, panel_y, panel_w, panel_h, 255, 255, 255, border_alpha);
+        }
+
+        // Draw frame preview if available
+        let preview_x = panel_x + padding;
+        let preview_y = panel_y + padding;
+
+        if let Some(ref frame) = state.check_in.frame {
+            self.draw_image_scaled(preview_x, preview_y, preview_w, preview_h, frame);
+        } else {
+            // Placeholder
+            self.fill_rect(preview_x, preview_y, preview_w, preview_h, 50, 50, 50, 200);
+            self.draw_text(preview_x + 80, preview_y + 70, "No frame", 150, 150, 150, 255, false);
+        }
+
+        // Draw prediction text
+        let text_y = preview_y + preview_h + 8;
+        if let Some(ref pred) = state.check_in.prediction {
+            // For multi-label, just show the first/primary label for check-in
+            // User confirms or rejects this specific prediction
+            if let Some((label, conf)) = pred.confidences.first() {
+                let conf_pct = (conf * 100.0) as i32;
+                let pred_text = format!("{} ({}%)", label, conf_pct);
+                self.draw_text(preview_x, text_y, &pred_text, 255, 255, 255, 255, true);
+            }
+        }
+
+        // Draw instructions
+        self.draw_text(preview_x, text_y + 20, "CTRL+ALT+Y/N", 150, 150, 150, 255, false);
+    }
+
+    fn draw_submission_preview(&mut self, frame: &RgbaImage, labels: &[String], layout: &LayoutConfig) {
+        let panel = &layout.panels.submission;
+        let preview_w = panel.preview_width;
+        let preview_h = panel.preview_height;
+        let padding = panel.padding;
+        let text_height = 24;
+        let panel_w = preview_w + padding * 2;
+        let panel_h = preview_h + text_height + padding * 2;
+
+        let (panel_x, panel_y) = calculate_position(
+            &layout.submission,
+            self.width,
+            self.height,
+            panel_w,
+            panel_h,
+        );
+
+        // Draw panel background
+        let bg = &panel.background;
+        let bg_alpha = (layout.style.background_opacity * 255.0) as u8;
+        self.fill_rect(panel_x, panel_y, panel_w, panel_h, bg.r, bg.g, bg.b, bg_alpha);
+
+        // Draw border
+        let border = &panel.border;
+        self.draw_rect_outline(panel_x, panel_y, panel_w, panel_h, border.r, border.g, border.b, 255);
+
+        // Draw frame preview
+        let preview_x = panel_x + padding;
+        let preview_y = panel_y + padding;
+        self.draw_image_scaled(preview_x, preview_y, preview_w, preview_h, frame);
+
+        // Draw labels
+        let text = &panel.text;
+        let text_y = preview_y + preview_h + 4;
+        let label_text = labels.join(", ");
+        self.draw_text(preview_x, text_y, &label_text, text.r, text.g, text.b, 255, true);
+    }
+
+    fn draw_suggestion(&mut self, suggestion: &str, image_path: &str, layout: &LayoutConfig) {
+        let panel = &layout.panels.suggestion;
+        let padding = panel.padding;
+
+        // Use preview dimensions from config, or defaults
+        let preview_w = if panel.preview_width > 0 { panel.preview_width } else { 200 };
+        let preview_h = if panel.preview_height > 0 { panel.preview_height } else { 112 };
+        let text_height = 44; // Space for label + instructions
+        let panel_w = preview_w + padding * 2;
+        let panel_h = preview_h + text_height + padding * 2;
+
+        let (panel_x, panel_y) = calculate_position(
+            &layout.suggestion,
+            self.width,
+            self.height,
+            panel_w,
+            panel_h,
+        );
+
+        // Draw panel background
+        let bg = &panel.background;
+        let bg_alpha = (layout.style.background_opacity * 255.0) as u8;
+        self.fill_rect(panel_x, panel_y, panel_w, panel_h, bg.r, bg.g, bg.b, bg_alpha);
+
+        // Draw border
+        let border = &panel.border;
+        self.draw_rect_outline(panel_x, panel_y, panel_w, panel_h, border.r, border.g, border.b, 255);
+
+        // Draw frame preview
+        let preview_x = panel_x + padding;
+        let preview_y = panel_y + padding;
+
+        if let Ok(img) = image::open(image_path) {
+            let rgba = img.to_rgba8();
+            self.draw_image_scaled(preview_x, preview_y, preview_w, preview_h, &rgba);
+        } else {
+            // Placeholder if image can't be loaded
+            self.fill_rect(preview_x, preview_y, preview_w, preview_h, 50, 50, 50, 200);
+        }
+
+        // Draw suggestion label
+        let accent = &panel.accent;
+        let label_text = format!("+{}", suggestion);
+        let text_y = preview_y + preview_h + 4;
+        self.draw_text(preview_x, text_y, &label_text, accent.r, accent.g, accent.b, 255, true);
+
+        // Draw Y/N instructions
+        let text = &panel.text;
+        self.draw_text(preview_x, text_y + 20, "CTRL+ALT+Y/N", text.r, text.g, text.b, 255, false);
+    }
+
+    fn draw_status(&mut self, msg: &str, layout: &LayoutConfig) {
+        // Calculate position (no panel size, just text)
+        let (x, y) = calculate_position(
+            &layout.status,
+            self.width,
+            self.height,
+            0,
+            20,
+        );
+        // Yellow text for status
+        self.draw_text(x, y, msg, 250, 204, 21, 255, false);
     }
 
     fn draw_error(&mut self, err: &str) {
-        // No background - just red text
+        // Red text at top-left area
         self.draw_text(14, 50, &err[..err.len().min(50)], 248, 113, 113, 255, false);
     }
 
@@ -536,7 +777,7 @@ use image::RgbaImage;
 
 use crate::config::{CategoryConfig, TargetConfig};
 use crate::daemon::{DaemonManager, IncomingMessage};
-use crate::hotkeys::{HotkeyEvent, HotkeyManager};
+use crate::hotkeys::HotkeyManager;
 use crate::inference::Classifier;
 
 /// Run the GDI overlay application (Windows only)
@@ -569,17 +810,8 @@ pub fn run(
     let (target_w, target_h) = capture_source.size();
     println!("Target: {}x{} at ({}, {})", target_w, target_h, target_x, target_y);
 
-    // Get screen dimensions for overlay window
-    let (screen_width, screen_height) = match xcap::Monitor::all() {
-        Ok(monitors) => {
-            monitors.iter()
-                .find(|m| m.is_primary())
-                .or_else(|| monitors.first())
-                .map(|m| (m.width() as i32, m.height() as i32))
-                .unwrap_or((1920, 1080))
-        }
-        Err(_) => (1920, 1080),
-    };
+    // Use target window dimensions for overlay
+    let (screen_width, screen_height) = (target_w as i32, target_h as i32);
 
     // Convert config labels to (char, String) for UI
     let label_keys_for_state: Vec<(char, String)> = config.labels.mappings.iter()
@@ -599,6 +831,8 @@ pub fn run(
     }));
 
     let current_frame = Arc::new(Mutex::new(None::<RgbaImage>));
+    // Previous frame buffer - used for labeling to avoid capturing after key affects game
+    let previous_frame = Arc::new(Mutex::new(None::<RgbaImage>));
 
     // Start hotkey listener (only in train mode)
     let hotkeys = if train_mode {
@@ -611,15 +845,20 @@ pub fn run(
             println!("Starting hotkey listener (no labels configured)...");
         } else {
             println!("Starting hotkey listener...");
+            println!("  Positive labels (this IS X):");
             for lk in &label_keys {
-                println!("  ALT+{} = {}", lk.key.to_uppercase(), lk.label);
+                println!("    ALT+{} = +{}", lk.key.to_uppercase(), lk.label);
+            }
+            println!("  Negative labels (this is NOT X):");
+            for lk in &label_keys {
+                println!("    ALT+SHIFT+{} = -{}", lk.key.to_uppercase(), lk.label);
             }
         }
-        println!("  ALT+L         = multi-label mode (toggle keys, Enter to save, Esc to cancel)");
-        println!("  ALT+SHIFT+L   = type custom label");
-        println!("  ALT+SHIFT+Y   = confirm check-in");
-        println!("  ALT+SHIFT+N   = reject check-in");
-        println!("  ALT+SHIFT+U   = undo last submission");
+        println!("  System commands:");
+        println!("    CTRL+ALT+Y  = confirm/accept");
+        println!("    CTRL+ALT+N  = reject");
+        println!("    CTRL+ALT+U  = undo last submission");
+        println!("    CTRL+ALT+S  = manual VLM suggest");
         println!();
 
         Some(HotkeyManager::new(label_keys))
@@ -639,6 +878,7 @@ pub fn run(
             use_gpu,
             category,
             config.suggest.prompt.as_deref(),
+            &config.daemon,
         ) {
             Ok(d) => Some(d),
             Err(e) => {
@@ -653,6 +893,7 @@ pub fn run(
     // Spawn inference thread
     let state_clone = Arc::clone(&state);
     let current_frame_clone = Arc::clone(&current_frame);
+    let previous_frame_clone = Arc::clone(&previous_frame);
     let model_path_clone = model_path.clone();
     let target_config = config.target.clone();
 
@@ -660,24 +901,32 @@ pub fn run(
         run_inference_loop(
             state_clone,
             current_frame_clone,
+            previous_frame_clone,
             model_path_clone,
             train_mode,
             target_config,
         );
     });
 
-    println!("Creating GDI overlay window ({}x{})...", screen_width, screen_height);
+    println!("Creating GDI overlay window ({}x{}) at ({}, {})...", screen_width, screen_height, target_x, target_y);
 
-    // Create GDI overlay
+    // Create GDI overlay positioned over the target window
     let mut overlay = GdiOverlay::new(
         Arc::clone(&state),
-        0,
-        0,
+        target_x,
+        target_y,
         screen_width,
         screen_height,
     )?;
 
     println!("Overlay ready - window should be click-through");
+
+    // Automatic suggestion timer
+    let suggest_interval_secs = config.suggest.interval_secs();
+    let mut last_suggest = Instant::now();
+    if let Some(secs) = suggest_interval_secs {
+        println!("Automatic suggestions every {} seconds", secs);
+    }
 
     // Main loop
     let mut last_frame = Instant::now();
@@ -687,12 +936,12 @@ pub fn run(
             break;
         }
 
-        // Process hotkeys
+        // Process hotkeys - use previous_frame for labeling to avoid capturing after key affects game
         if let Some(ref hotkeys) = hotkeys {
-            process_hotkeys(
+            crate::input::process_hotkeys(
                 hotkeys,
                 &state,
-                &current_frame,
+                &previous_frame,
                 daemon.as_ref(),
                 &data_dir,
             );
@@ -703,17 +952,64 @@ pub fn run(
             process_daemon_messages(daemon, &state);
         }
 
+        // Automatic suggestions (if configured)
+        if let (Some(ref daemon), Some(interval_secs)) = (&daemon, suggest_interval_secs) {
+            if last_suggest.elapsed() >= Duration::from_secs(interval_secs) {
+                last_suggest = Instant::now();
+
+                // Capture current frame for suggestion
+                if let Ok(frame_guard) = current_frame.lock() {
+                    if let Some(ref frame) = *frame_guard {
+                        let filename = format!(
+                            "suggest_{}.png",
+                            chrono::Utc::now().format("%Y%m%d_%H%M%S")
+                        );
+                        let path = data_dir.join("suggest").join(&filename);
+
+                        // Ensure suggest directory exists
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+
+                        // Save and queue for VLM
+                        if frame.save(&path).is_ok() {
+                            let _ = daemon.send_suggest(&path);
+                            println!("[suggest] Auto-queued: {}", filename);
+                        }
+                    }
+                }
+            }
+        }
+
         // Render at ~30 FPS (GDI is slower than D2D)
         let now = Instant::now();
         if now.duration_since(last_frame) >= Duration::from_millis(33) {
             last_frame = now;
             overlay.render()?;
 
-            // Clear old status messages
+            // Clear old status messages and panels based on config timeouts
             if let Ok(mut s) = state.lock() {
                 if let Some((_, time)) = &s.status_message {
                     if time.elapsed() > Duration::from_secs(3) {
                         s.status_message = None;
+                    }
+                }
+                // Clear submission preview based on config timeout
+                let submission_timeout = s.layout.panels.submission.timeout_secs as u64;
+                if submission_timeout > 0 {
+                    if let Some((_, _, time)) = &s.last_submission {
+                        if time.elapsed() > Duration::from_secs(submission_timeout) {
+                            s.last_submission = None;
+                        }
+                    }
+                }
+                // Clear suggestion based on config timeout
+                let suggestion_timeout = s.layout.panels.suggestion.timeout_secs as u64;
+                if suggestion_timeout > 0 {
+                    if let Some((_, _, time)) = &s.last_suggestion {
+                        if time.elapsed() > Duration::from_secs(suggestion_timeout) {
+                            s.last_suggestion = None;
+                        }
                     }
                 }
             }
@@ -725,109 +1021,6 @@ pub fn run(
     Ok(())
 }
 
-fn process_hotkeys(
-    hotkeys: &HotkeyManager,
-    state: &Arc<Mutex<AppState>>,
-    current_frame: &Arc<Mutex<Option<RgbaImage>>>,
-    daemon: Option<&DaemonManager>,
-    data_dir: &PathBuf,
-) {
-    for event in hotkeys.poll_events() {
-        match event {
-            HotkeyEvent::AltPressed => {
-                if let Ok(mut s) = state.lock() {
-                    s.show_label_hints = true;
-                }
-            }
-
-            HotkeyEvent::AltReleased => {
-                if let Ok(mut s) = state.lock() {
-                    s.show_label_hints = false;
-                }
-            }
-
-            HotkeyEvent::InstantCapture(label) => {
-                let frame = current_frame.lock().ok().and_then(|f| f.clone());
-                if let (Some(daemon), Some(frame)) = (daemon, frame) {
-                    if daemon.send_labeled_frame(&frame, vec![label.clone()]).is_ok() {
-                        if let Ok(mut s) = state.lock() {
-                            s.status_message = Some((format!("Saved [{}]", label), Instant::now()));
-                        }
-                    }
-                }
-            }
-
-            HotkeyEvent::ArmCapture => {
-                if let Ok(mut s) = state.lock() {
-                    if !s.armed && !s.new_label_mode {
-                        s.armed = true;
-                        s.pending_labels.clear();
-                        s.status_message = Some(("ARMED".to_string(), Instant::now()));
-                    }
-                }
-                hotkeys.set_armed(true);
-            }
-
-            HotkeyEvent::ToggleLabel(label) => {
-                if let Ok(mut s) = state.lock() {
-                    if s.armed {
-                        if s.pending_labels.contains(&label) {
-                            s.pending_labels.retain(|l| l != &label);
-                        } else {
-                            s.pending_labels.push(label);
-                        }
-                    }
-                }
-            }
-
-            HotkeyEvent::ArmedSubmit => {
-                let mut should_disarm = false;
-                if let Ok(mut s) = state.lock() {
-                    if s.armed && !s.pending_labels.is_empty() {
-                        let labels = s.pending_labels.clone();
-                        let frame = current_frame.lock().ok().and_then(|f| f.clone());
-
-                        if let (Some(daemon), Some(frame)) = (daemon, frame) {
-                            if daemon.send_labeled_frame(&frame, labels.clone()).is_ok() {
-                                s.status_message = Some((format!("Saved [{}]", labels.join(",")), Instant::now()));
-                            }
-                        }
-
-                        s.armed = false;
-                        s.pending_labels.clear();
-                        should_disarm = true;
-                    }
-                }
-                if should_disarm {
-                    hotkeys.set_armed(false);
-                }
-            }
-
-            HotkeyEvent::ArmedCancel => {
-                if let Ok(mut s) = state.lock() {
-                    if s.armed {
-                        s.armed = false;
-                        s.pending_labels.clear();
-                        s.status_message = Some(("Cancelled".to_string(), Instant::now()));
-                    }
-                }
-                hotkeys.set_armed(false);
-            }
-
-            HotkeyEvent::Undo => {
-                if let Some(daemon) = daemon {
-                    if daemon.send_undo().is_ok() {
-                        if let Ok(mut s) = state.lock() {
-                            s.status_message = Some(("Undone".to_string(), Instant::now()));
-                        }
-                    }
-                }
-            }
-
-            _ => {}
-        }
-    }
-}
 
 fn process_daemon_messages(daemon: &DaemonManager, state: &Arc<Mutex<AppState>>) {
     let daemon_state = daemon.state();
@@ -845,6 +1038,13 @@ fn process_daemon_messages(daemon: &DaemonManager, state: &Arc<Mutex<AppState>>)
                     s.status_message = Some(("Model updated!".to_string(), Instant::now()));
                 }
             }
+            IncomingMessage::Suggestion { suggestion, image_path } => {
+                if let Ok(mut s) = state.lock() {
+                    // Clean up the suggestion - extract just the label
+                    let label = suggestion.trim().to_lowercase();
+                    s.last_suggestion = Some((label, image_path, Instant::now()));
+                }
+            }
             _ => {}
         }
     }
@@ -853,36 +1053,43 @@ fn process_daemon_messages(daemon: &DaemonManager, state: &Arc<Mutex<AppState>>)
 fn run_inference_loop(
     state: Arc<Mutex<AppState>>,
     current_frame: Arc<Mutex<Option<RgbaImage>>>,
+    previous_frame: Arc<Mutex<Option<RgbaImage>>>,
     model_path: PathBuf,
     train_mode: bool,
     target: TargetConfig,
 ) {
     // Try to load model - it's optional, especially for new categories
-    let mut classifier = match Classifier::new(&model_path) {
-        Ok(c) => {
+    // Check existence BEFORE trying to load to avoid confusing error messages
+    let mut classifier = if !model_path.exists() {
+        let msg = if train_mode {
+            "No model yet - label frames to train"
+        } else {
+            "No model - run with -t to train"
+        };
+        println!("{}", msg);
+        // Don't set as error in train mode - it's expected
+        if !train_mode {
             if let Ok(mut s) = state.lock() {
-                s.model_loaded = true;
+                s.error = Some(msg.to_string());
             }
-            Some(c)
         }
-        Err(e) => {
-            let msg = if !model_path.exists() {
-                if train_mode {
-                    "No model yet - label frames to train".to_string()
-                } else {
-                    "No model - run with -t to train".to_string()
+        None
+    } else {
+        match Classifier::new(&model_path) {
+            Ok(c) => {
+                if let Ok(mut s) = state.lock() {
+                    s.model_loaded = true;
                 }
-            } else {
-                format!("Model error: {}", e)
-            };
-            println!("{}", msg);
-            if let Ok(mut s) = state.lock() {
-                // Don't set as error if just missing in train mode
-                if model_path.exists() || !train_mode {
+                Some(c)
+            }
+            Err(e) => {
+                let msg = format!("Model error: {}", e);
+                println!("{}", msg);
+                if let Ok(mut s) = state.lock() {
                     s.error = Some(msg);
                 }
+                None
             }
-            None
         }
     };
 
@@ -898,6 +1105,7 @@ fn run_inference_loop(
     };
 
     let mut last_model_check = Instant::now();
+    let mut frames_since_check_in = 0u32;
 
     loop {
         let start = Instant::now();
@@ -911,25 +1119,54 @@ fn run_inference_loop(
             }
         };
 
-        // Store current frame for capture (always, even without model)
-        if let Ok(mut f) = current_frame.lock() {
-            *f = Some(capture.clone());
+        // Rotate frames: previous = current, current = new capture
+        // This ensures labeling uses the frame from BEFORE the keypress
+        if let (Ok(mut prev), Ok(mut curr)) = (previous_frame.lock(), current_frame.lock()) {
+            *prev = curr.take();
+            *curr = Some(capture.clone());
         }
 
-        // Run inference only if we have a model
-        if let Some(ref mut c) = classifier {
+        // Run inference if we have a model
+        let prediction = if let Some(ref mut c) = classifier {
             match c.predict(&capture) {
-                Ok(prediction) => {
+                Ok(pred) => {
                     if let Ok(mut s) = state.lock() {
-                        s.prediction = Some(prediction);
+                        s.prediction = Some(pred.clone());
                         s.error = None;
                     }
+                    Some(pred)
                 }
                 Err(e) => {
                     if let Ok(mut s) = state.lock() {
                         s.error = Some(format!("Inference: {}", e));
                     }
+                    None
                 }
+            }
+        } else {
+            None
+        };
+
+        // Check-in logic (runs even without model, in train mode only)
+        if train_mode {
+            frames_since_check_in += 1;
+
+            // Check-in every ~60 seconds at 10 FPS = 600 frames
+            let check_in_interval = 600u32;
+
+            if frames_since_check_in >= check_in_interval {
+                if let Ok(mut s) = state.lock() {
+                    // Only trigger check-in if model made a confident prediction
+                    if !s.check_in.active && !s.new_label_mode && prediction.is_some() {
+                        s.check_in = crate::overlay::CheckInState {
+                            active: true,
+                            frame: Some(capture.clone()),
+                            prediction: prediction.clone(),
+                            timeout: None,
+                        };
+                    }
+                }
+                frames_since_check_in = 0;
             }
         }
 
